@@ -10,8 +10,10 @@ from app.conversation_store import (
 )
 from app.hybrid_retriever import hybrid_search
 from app.llm_client import LLMClientError, LLMResult, generate_answer
+from app.memory import estimate_tokens, pack_history, preserve_constraints, select_topic
 from app.prompt_builder import build_prompt_package
-from app.query_rewriter import rewrite_query_with_history
+from app.query_rewriter import REWRITE_SYSTEM_PROMPT, rewrite_query_with_history
+from app.retriever import detect_product
 from app.vision_analyzer import (
     analyze_images_for_retrieval,
     build_multimodal_retrieval_query,
@@ -134,8 +136,8 @@ def build_history_aware_retrieval_query(
         return question
     # 如果存在历史 → 拼接：历史 + 当前问题，交给向量检索
     return (
-        f"最近对话历史：\n{history_text}\n"
-        f"当前问题：{question}"
+        f"当前问题：{question}\n"
+        f"最近对话历史：\n{history_text}"
     )
 
 # 整个项目对外的主入口函数
@@ -145,7 +147,8 @@ def answer_question(
     question: str,
     images: list[str] | None = None,
     settings: Settings | None = None,
-    conversation_history:list[ConversationTurn]|None=None
+    conversation_history: list[ConversationTurn] | None = None,
+    memory: dict | None = None,
 ) -> dict[str, Any]:
     """Run the complete customer-service pipeline."""
     # - 如果调用方手动传入 settings 对象，就用传入的；
@@ -159,36 +162,14 @@ def answer_question(
     # 视觉预分析、检索、上下文构造、大模型回答都会计入总耗时。
     pipeline_started_at = perf_counter()
 
-    current_history=conversation_history or []
-
-    # 检索查询构造：开启改写且有历史时，让大模型把追问还原成
-    # 可独立检索的完整问题；失败或未开启时回退历史原文拼接。
-    # 改写器自身在 mock provider 下抛错，走统一的失败回退路径。
-    rewrite_meta: dict[str, Any] | None = None
-    if current_settings.query_rewrite_enabled and current_history:
-        try:
-            rewrite_meta = rewrite_query_with_history(
-                question,
-                current_history,
-                current_settings,
-            )
-            retrieval_query = rewrite_meta["query"]
-        except Exception as error:
-            logger.warning(
-                "query_rewrite_failed fallback_to_concat error=%s",
-                error,
-            )
-            rewrite_meta = None
-
-    if rewrite_meta is None:
-        retrieval_query = build_history_aware_retrieval_query(
-            question,
-            current_history,
-        )
+    current_history, summary, state = select_topic(conversation_history or [], memory or {}, question)
+    base_query = question
+    rewrite_meta = None
     # 保存视觉预分析结果，便于后面记录指标或调试。
     vision_analysis = None
 
     preferred_product = None
+    target_product = state.get("product")
     # 如果用户上传了图片，先调用视觉模型提取检索线索
     if current_images:
         vision_analysis_started_at = perf_counter()
@@ -232,41 +213,34 @@ def answer_question(
             # 把本次策略存入vision_analysis字典，方便日志/评测查看
             vision_analysis["retrieval_strategy"] = product_strategy["strategy"]
             # 先用图片分析结果，生成multimodal_query（带产品提示的检索文本）
-            multimodal_query=build_multimodal_retrieval_query(
+            base_query = build_multimodal_retrieval_query(
                 question=question,
                 analysis=vision_analysis,
                 include_product_hint=(
                     product_strategy["include_product_hint"]
                 ),
             )
-            # 再构造最终用于向量检索的retrieval_query：
-            # 开启改写时对多模态查询同样先做指代消解，否则回退拼接
-            if current_settings.query_rewrite_enabled and current_history:
-                try:
-                    rewrite_meta = rewrite_query_with_history(
-                        multimodal_query,
-                        current_history,
-                        current_settings,
-                    )
-                    retrieval_query = rewrite_meta["query"]
-                except Exception as error:
-                    logger.warning(
-                        "query_rewrite_failed_multimodal fallback_to_concat error=%s",
-                        error,
-                    )
-                    rewrite_meta = None
-                    retrieval_query = build_history_aware_retrieval_query(
-                        multimodal_query,
-                        current_history,
-                    )
-            else:
-                retrieval_query = build_history_aware_retrieval_query(
-                    multimodal_query,
-                    current_history,
-                )
-
             # 取出偏好产品，传给hybrid_search做软加分（soft_boost场景生效）
             preferred_product = product_strategy["preferred_product"]
+            if not target_product and product_strategy["include_product_hint"]:
+                target_product = detect_product(vision_analysis.get("product_hint", ""))
+
+    # 改写只做一次。近期原文、摘要和当前型号一起受预算约束。
+    rewrite_room = current_settings.context_window_tokens - estimate_tokens(REWRITE_SYSTEM_PROMPT + base_query) - 264
+    recent, notes = pack_history(current_history, summary, state, max(0, min(rewrite_room, current_settings.history_token_budget)))
+    retrieval_query = base_query
+    if recent or summary or memory:
+        retrieval_query = build_history_aware_retrieval_query(base_query, recent[-1:])
+        # 摘要用于改写和作答。字面/向量检索只补当前产品与现象，避免塞入历史噪声。
+        anchors = [state.get(key, "") for key in ("product", "model", "fault")]
+        retrieval_query = " ".join([retrieval_query, *(v for v in anchors if v and v not in retrieval_query)])
+        if current_settings.query_rewrite_enabled and estimate_tokens(notes + format_conversation_history(recent)) < rewrite_room:
+            try:
+                rewrite_meta = rewrite_query_with_history(base_query, recent, current_settings, memory_text=notes)
+                retrieval_query = rewrite_meta["query"]
+            except Exception as error:
+                logger.warning("query_rewrite_failed fallback_to_history error=%s", error)
+        retrieval_query = preserve_constraints(retrieval_query, question, state)
 
     # 检索模块单独的计时起点专门用来只测 hybrid_search这一步花多久。
     retrieval_started_at = perf_counter()
@@ -275,6 +249,9 @@ def answer_question(
     # 所有检索参数不再写死硬编码，全部从 settings 配置读取。
     retrieved_records = hybrid_search(
         query=retrieval_query,
+        original_query=question,
+        target_product=target_product,
+        active_model=state.get("model"),
         semantic_top_k=current_settings.semantic_top_k,
         seed_top_k=current_settings.seed_top_k,
         window_size=current_settings.neighbor_window_size,
@@ -301,6 +278,7 @@ def answer_question(
                 "请补充产品名称、型号或具体故障现象。"
             ),
             "references": [],
+            "citations": [],
             "image_ids": [],
             "metrics": build_metrics(
                 settings=current_settings,
@@ -325,6 +303,22 @@ def answer_question(
         query=retrieval_query,
     )
 
+    input_budget = current_settings.context_window_tokens - current_settings.llm_max_output_tokens
+    while context_package["records"]:
+        prompt_package = build_prompt_package(
+            question=question, context_package=context_package, user_images=current_images,
+            max_answer_images=current_settings.max_answer_images, conversation_history=current_history,
+            summary=summary, state=state, history_budget=current_settings.history_token_budget,
+            input_budget=input_budget,
+        )
+        if prompt_package["estimated_input_tokens"] <= input_budget:
+            break
+        # 历史已压缩，剩余空间仍不足时才从最低排名移除整块证据。
+        context_package = build_context_package(
+            context_package["records"][:-1], current_settings.max_context_chars,
+            current_settings.max_text_chars, query=retrieval_query,
+        )
+
     # 分支判断：检索有结果，但是全部被上下文字符上限过滤丢弃。
     if not context_package["records"]:
 
@@ -348,16 +342,6 @@ def answer_question(
             ),
         }
 
-    # 第三步：构建完整 prompt 数据包。
-    # 传入用户问题和上下文包，输出包含 system_prompt、user_prompt、image_ids、统计元数据。内部会做空校验，问题为空 / 上下文为空会抛异常。
-    prompt_package = build_prompt_package(
-        question=question,
-        context_package=context_package,
-        user_images=current_images,
-        max_answer_images=current_settings.max_answer_images,
-        conversation_history=current_history,
-    )
-
     # 第四步：根据配置选择模型后端。
     llm_result = generate_answer(
         prompt_package=prompt_package,
@@ -379,8 +363,11 @@ def answer_question(
         input_image_count=len(current_images),
     )
     # 检索查询改写观测字段：是否启用改写、改写消耗
+    result_metrics["estimated_input_tokens"] = prompt_package["estimated_input_tokens"]
+    result_metrics["recent_turns_in_prompt"] = prompt_package["history_count"]
     result_metrics["query_rewrite_used"] = rewrite_meta is not None
     if rewrite_meta is not None:
+        result_metrics["query_rewrite_prompt_tokens"] = rewrite_meta.get("prompt_tokens")
         result_metrics["query_rewrite_tokens"] = rewrite_meta.get("total_tokens")
         result_metrics["query_rewrite_latency_ms"] = rewrite_meta.get(
             "latency_ms"
@@ -389,6 +376,7 @@ def answer_question(
     # 函数最终返回结构化字典。
     return {
         "answer": llm_result.answer,
+        "citations": llm_result.citations,
         "references": context_package["records"],
         # 模型结合问题和资料选择的最终图片，最多3张
         "image_ids": llm_result.image_ids,

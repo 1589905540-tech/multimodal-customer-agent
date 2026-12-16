@@ -106,9 +106,22 @@ function appendMessage(role, text, data = null) {
     const metadata = document.createElement("div");
     metadata.className = "message-meta";
     addBadge(metadata, data.agent.intent);
+    if (data.metrics.provider === "mock" && data.metrics.llm_called) addBadge(metadata, "离线模拟");
     addBadge(metadata, `${data.metrics.total_latency_ms} ms`);
     if (data.agent.handoff_required) addBadge(metadata, "已转人工", true);
     article.append(metadata);
+    if (data.citations?.length) {
+      const details = document.createElement("details");
+      const label = document.createElement("summary");
+      label.textContent = "查看回答引用的手册原文";
+      details.append(label);
+      for (const { chunk_id, quote } of data.citations) {
+        const line = document.createElement("p");
+        line.textContent = chunk_id + " · " + quote;
+        details.append(line);
+      }
+      article.append(details);
+    }
     if (data.images?.length) renderAnswerImages(article, data.images);
     renderFeedback(article, data);
   }

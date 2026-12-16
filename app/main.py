@@ -44,6 +44,7 @@ from app.config import (
     validate_runtime_settings,
 )
 from app.conversation_store import ConversationStore
+from app.evidence import CitedStep
 from app.input_security import (
     SESSION_ID_PATTERN,
     ImageValidationError,
@@ -187,6 +188,9 @@ class ChatMetrics(BaseModel):
     llm_attempt_count: int = 0
     llm_retry_count: int = 0
     llm_circuit_state: str = "not_called"
+    estimated_input_tokens: int | None = None
+    recent_turns_in_prompt: int | None = None
+    query_rewrite_prompt_tokens: int | None = None
     query_rewrite_used: bool = False
     query_rewrite_tokens: int | None = None
     query_rewrite_latency_ms: int | None = None
@@ -273,6 +277,7 @@ class ChatData(BaseModel):
     session_id: str
     request_id: str
     timestamp: int
+    citations: list[CitedStep] = Field(default_factory=list)
     references: list[KnowledgeReference] = Field(
         default_factory=list,
         description="Knowledge chunks retrieved from the manuals",
@@ -794,9 +799,7 @@ def chat(
     # 如果用户传了 session_id，就使用用户传的；否则，自动生成一个新的 session_id。
     session_id = request.session_id or f"kf_session_{uuid4().hex[:12]}"
 
-    conversation_history = conversation_store.get_history(
-        session_id
-    )
+    conversation_history, memory = conversation_store.get_context(session_id)
 
     agent_decision, routed_by = _route_request(request.question)
 
@@ -842,6 +845,7 @@ def chat(
                 request.question,
                 images=request.images,
                 conversation_history=conversation_history,
+                memory=memory,
             )
         except LLMClientError as error:
             metrics_registry.increment(
@@ -879,6 +883,8 @@ def chat(
             service_result,
         )
         if agent_decision.handoff_required:
+            service_result["image_ids"] = []
+            service_result["citations"] = []
             service_result["answer"] = (
                 agent_decision.response_message
                 or service_result["answer"]
@@ -1014,6 +1020,7 @@ def chat(
             request_id=http_request.state.request_id,
             timestamp=int(datetime.now(timezone.utc).timestamp()),
             references=references,
+            citations=service_result.get("citations", []),
             image_ids=service_result["image_ids"],
             images=[
                 KnowledgeImage(
@@ -1064,7 +1071,7 @@ def chat_stream(
     - done        终态载荷（含完整 metrics；error 时携带错误信息）
     """
     session_id = request.session_id or f"kf_session_{uuid4().hex[:12]}"
-    conversation_history = conversation_store.get_history(session_id)
+    conversation_history, memory = conversation_store.get_context(session_id)
     agent_decision, routed_by = _route_request(request.question)
 
     def event_stream():
@@ -1123,6 +1130,7 @@ def chat_stream(
                     request.question,
                     images=request.images,
                     conversation_history=conversation_history,
+                    memory=memory,
                 )
             except LLMClientError as error:
                 metrics_registry.increment(
@@ -1152,6 +1160,8 @@ def chat_stream(
                     service_result,
                 )
                 if agent_decision.handoff_required:
+                    service_result["image_ids"] = []
+                    service_result["citations"] = []
                     service_result["answer"] = (
                         agent_decision.response_message
                         or service_result["answer"]
@@ -1190,7 +1200,7 @@ def chat_stream(
         if agent_decision.action == "ask_clarification" and not ticket_id:
             yield _sse("message", {"text": service_result["answer"]})
 
-        if service_result["references"]:
+        if service_result["references"] and not ticket_id:
             yield _sse(
                 "references",
                 {
@@ -1217,6 +1227,7 @@ def chat_stream(
                 if part.strip():
                     yield _sse("delta", {"text": part})
 
+        conversation_store.append_turn(session_id, request.question, answer)
         metrics = service_result["metrics"]
         metrics_registry.increment(
             "agent_chat_requests_total",
@@ -1231,6 +1242,7 @@ def chat_stream(
                 "session_id": session_id,
                 "request_id": http_request.state.request_id,
                 "answer": answer,
+                "citations": service_result.get("citations", []),
                 "image_ids": service_result["image_ids"],
                 "images": [
                     {

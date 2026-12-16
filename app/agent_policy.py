@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -147,7 +148,11 @@ def classify_request(question: str) -> AgentDecision:
             response_message="已识别到您希望联系人工客服。",
         )
 
-    if any(term in clean_question for term in BUSINESS_ACTION_TERMS):
+    business_question = re.sub(
+        r"(?:不想|不打算|不要|不需要|不用|不是要|不申请)(?:申请|办理)?(?:退款|退货|换货|换新)",
+        "", clean_question,
+    )
+    if any(term in business_question for term in BUSINESS_ACTION_TERMS):
         return AgentDecision(
             intent="business_action",
             action="handoff_to_human",
@@ -195,7 +200,7 @@ def review_evidence(
     references = service_result.get("references") or []
     metrics = service_result.get("metrics") or {}
     context_record_count = int(metrics.get("context_record_count", 0))
-    if not references or context_record_count < 1:
+    if not references or context_record_count < 1 or not service_result.get("citations"):
         return replace(
             decision,
             action="handoff_to_human",

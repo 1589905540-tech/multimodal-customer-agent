@@ -119,8 +119,8 @@ def semantic_search(
     
     query_text=QUERY_PREFIX+clean_query
     
-    model = get_embedding_model()
     with _MODEL_LOCK:
+        model = get_embedding_model()
         query_vector=model.encode(
             query_text,
             normalize_embeddings=True,

@@ -6,6 +6,8 @@
 
 [![CI](https://github.com/Yyitan/multimodal-customer-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Yyitan/multimodal-customer-agent/actions/workflows/ci.yml)
 
+先在 PyCharm 里跟用户走两遍售后问答，再查阅完整架构。[表带问答、证据不足建单与复跑数据](docs/two-chat-flows.md)
+
 ## 演示
 
 | 对话工作台 | 工单队列 |
@@ -18,8 +20,8 @@
 
 - 决策：三档可配路由（确定性规则 / 大模型 function-calling / 护栏+大模型混合）、动作选择、证据复核、人工升级、信息不足时主动追问。
 - 感知：最多 3 张图片的视觉预分析和产品置信度判断。
-- 知识：关键词与向量混合检索、产品别名词典、产品过滤、邻接知识扩展。
-- 记忆：SQLite 多轮会话历史，支持服务重启后恢复；可选 LLM 检索改写。
+- 知识检索支持双查询、中文短语与向量召回、按片段 ID 的 RRF 融合，以及逐步核对引用原文。
+- 会话记忆在 SQLite 保存近期原文、早期摘要和设备状态，并按估算的 Token 预算组装多轮上下文。
 - 工具：人工工单、状态流转、用户反馈和运营汇总。
 - 韧性：视觉降级、模型重试、指数退避、熔断和错误分类。
 - 工程：API 鉴权、限流、输入校验、版本化接口、SSE 流式响应、Prometheus 指标和审计日志。

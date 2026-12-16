@@ -25,19 +25,21 @@ REWRITE_SYSTEM_PROMPT = """你把用户在多轮客服对话中的最新追问�
   不得丢失产品指代，例如历史在聊发电机时，"那个开关怎么设置"
   应改写为"发电机的经济控制开关怎么设置"。
 - 只结合对话历史补充指代对象，不要引入历史和当前问题之外的新信息。
+- 保留用户当前确认的型号和所有否定条件，纠正型号时以最新说明为准。
 - 不要回答问题，只输出改写后的问题本身，一行，不要任何解释或引号。"""
 
 
 def build_rewrite_messages(
     question: str,
     history: list[ConversationTurn],
+    memory_text: str = "",
 ) -> list[dict[str, str]]:
     history_text = format_conversation_history(history)
     return [
         {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
         {
             "role": "user",
-            "content": f"对话历史：\n{history_text}\n\n当前问题：{question}\n\n改写后的问题：",
+            "content": f"会话记录：{memory_text}\n对话历史：\n{history_text}\n\n当前问题：{question}\n\n改写后的问题：",
         },
     ]
 
@@ -46,6 +48,7 @@ def rewrite_query_with_history(
     question: str,
     history: list[ConversationTurn],
     settings: Settings,
+    memory_text: str = "",
 ) -> dict[str, Any]:
     """调用大模型改写检索查询。
 
@@ -60,7 +63,7 @@ def rewrite_query_with_history(
 
     request_options: dict[str, Any] = {
         "model": settings.llm_model,
-        "messages": build_rewrite_messages(question, history),
+        "messages": build_rewrite_messages(question, history, memory_text),
         "max_tokens": 200,
         "temperature": 0,
     }
@@ -85,5 +88,6 @@ def rewrite_query_with_history(
     return {
         "query": first_line,
         "latency_ms": latency_ms,
+        "prompt_tokens": usage.prompt_tokens if usage else None,
         "total_tokens": usage.total_tokens if usage else None,
     }

@@ -50,6 +50,7 @@ def make_service_result(answer: str, references: int = 1) -> dict:
     return {
         "answer": answer,
         "references": records,
+        "citations": [{"text": answer, "chunk_id": r["chunk_id"], "quote": r["text"]} for r in records],
         "image_ids": [],
         "metrics": {
             "llm_called": True,

@@ -2,6 +2,8 @@ import re
 from typing import Any
 
 from app.hybrid_retriever import hybrid_search
+from app.retriever import MODEL_CODE, extract_keywords, mentioned_models
+from app.retriever import query_terms as _query_terms
 
 
 def clean_text(text:str)->str:
@@ -30,12 +32,28 @@ def truncate_text(text:str,max_chars:int,)->str:
         +"\n[该知识块后续内容已经截断]"
     )
     
-def format_record(record:dict[str,Any],rank:int,max_text_chars:int,)->str:
+def visible_excerpt(text: str, limit: int, terms: set[str], models: set[str]) -> str:
+    if len(text) <= limit:
+        return text
+    # 长块取围绕匹配段落的连续原文。例如配件清单可能在目录末尾。
+    lines = list(re.finditer(r"[^\n]+", text))
+    best = max(lines, key=lambda m: (bool(models & set(mentioned_models(m.group()))),
+                                     len(terms & _query_terms(m.group()))))
+    focus = best.start()
+    for match in MODEL_CODE.finditer(best.group()):
+        if match.group().upper() in models:
+            focus += match.start()
+            break
+    start = min(max(0, focus - limit // 4), len(text) - limit)
+    return text[start:start + limit]
+
+
+def format_record(record:dict[str,Any],rank:int,max_text_chars:int, excerpt: str | None = None)->str:
     """把一条知识记录转换为适合大模型阅读的文本。"""
     # 先拿 record 里面原始正文，调用`clean_text`清洗空格空行
     text=clean_text(record["text"])
     # 调用`truncate_text`，单条正文做长度截断。
-    text=truncate_text(text,max_chars=max_text_chars,)
+    text = truncate_text(text, max_chars=max_text_chars) if excerpt is None else excerpt
     
     # 取出关联图片 id 列表：
     image_ids=record["image_ids"]
@@ -74,28 +92,6 @@ def _image_position(record: dict[str, Any]) -> int | None:
 
     match = re.search(r"(\d+)$", str(image_ids[0]))
     return int(match.group(1)) if match else None
-
-
-def _query_terms(text: str) -> set[str]:
-    """提取中英文短词，计算问题与知识块的轻量文字相关性。"""
-    # 建一个空集合
-    terms: set[str] = set()
-    # 轻量分词器，正则 `[\u4e00-\u9fff]+|[a-z0-9][a-z0-9_-]*` 把文本切成两种段：连续中文 / 英文单词或数字串。
-    for segment in re.findall(
-        r"[\u4e00-\u9fff]+|[a-z0-9][a-z0-9_-]*",
-        text.lower(),
-    ):
-        if re.fullmatch(r"[\u4e00-\u9fff]+", segment):
-            # 遇到连续中文段，生成 **2-gram、3-gram、4-gram**：比如 "更换表带" 会切出 `更换, 换表, 表带, 更换表, 换表带`。
-            for size in (2, 3, 4):
-                terms.update(
-                    segment[index:index + size]
-                    for index in range(len(segment) - size + 1)
-                )
-        else:
-            terms.add(segment)
-
-    return terms
 
 
 def _record_relevance(
@@ -297,6 +293,9 @@ def build_context_package(
     # `max_text_chars=1200`：传给 format_record，单条资料正文最大字符数。
     # 存放每一条格式化后的资料字符串；
     context_blocks=[]
+    visible_evidence = {}
+    terms = set(extract_keywords(query or ""))
+    models = set(mentioned_models(query or ""))
     # 真正被选进上下文的原始 record；
     selected_records=[]
     # 记录当前累计已经使用的字符总数。
@@ -304,10 +303,11 @@ def build_context_package(
     
     # 循环检索结果，rank 从 1 开始；把单条 record 格式化为完整的资料字符串 block。
     for rank,record in enumerate(records,start=1):
+        excerpt = visible_excerpt(clean_text(record["text"]), max_text_chars, terms, models)
         block=format_record(
             record,
             rank=rank,
-            max_text_chars=max_text_chars,
+            max_text_chars=max_text_chars, excerpt=excerpt,
         )
         
         # 分隔符：后面我们会用`"\n\n---\n\n"`分割不同资料块。`---`加上换行一共 7 个字符。
@@ -327,6 +327,7 @@ def build_context_package(
         
         # 没有超限：把 block 存入列表，原始 record 存入选中列表，更新累计字符长度。
         context_blocks.append(block)
+        visible_evidence[record["chunk_id"]] = excerpt
         selected_records.append(record)
         current_length=next_length
         
@@ -347,6 +348,7 @@ def build_context_package(
     return {
         "context": context,
         "records": selected_records,
+        "visible_evidence": visible_evidence,
         "image_ids": image_ids,
         "image_groups": image_groups,
         "record_count": len(selected_records),

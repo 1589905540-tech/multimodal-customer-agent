@@ -4,6 +4,7 @@ from app.conversation_store import (
     ConversationTurn,
     format_conversation_history,
 )
+from app.memory import estimate_tokens, pack_history
 
 SYSTEM_PROMPT = """你是一个专业、谨慎的多模态产品客服助手。
 
@@ -33,6 +34,7 @@ def build_user_prompt(
     max_answer_images: int,
     conversation_history: list[ConversationTurn] | None = None,
     image_groups: list[list[str]] | None = None,
+    memory_text: str = "",
 ) -> str:
     """构造发送给大模型的用户信息"""
     # 判断图片 ID 列表是否非空：
@@ -57,7 +59,7 @@ def build_user_prompt(
 
     # format_conversation_history把[{'question':'xxx','answer':'xxx'},...] 转成可读字符串
     history_text = format_conversation_history(conversation_history or [])
-    history_text = history_text or "无"
+    history_text = "\n".join(s for s in (memory_text, history_text) if s) or "无"
     return f"""请根据下面的知识库参考资料回答用户问题。
 
 最近对话历史：
@@ -89,21 +91,10 @@ def build_user_prompt(
 - 最多选择 {max_answer_images} 张图片。
 - 不需要图片时返回空数组。
 - 不允许返回候选列表之外的图片ID。
-- answer字段中禁止出现任何候选图片ID。
-- answer字段中禁止出现“资料1”“资料2”“参考资料3”等内部编号。
-- 不要在answer中列出“推荐图片”“参考图片”或图片文件名。
-- answer字段中不要描述、推荐或列举图片，也不要使用“查看图片”“参考图片”“相关示意图”等表达。
-- 无论“查看/参考/参见”出现在“图片/示意图”前面还是后面，answer都不得包含这类图片引导语。
-- 所有图片只能通过image_ids字段返回，由前端单独展示。
-- 不要使用“见资料X”“参考资料X”等内部引用表达。
-- 图片只通过image_ids字段返回，由系统单独展示。
-
-只返回下面格式得合法JSON。不要添加其他文字：
-
-{{
-    "answer":"面向用户的客服回答",
-    "image_ids":["候选图片ID"]
-}}
+- 每条操作或结论写在 steps 的一项，text 是给用户的话，chunk_id 是资料中的知识块ID。
+- quote 必须逐字复制同一块正文中的连续原文，能够直接支持该项。回答不了核心问题时，返回 answerable=false、steps=[]、image_ids=[]。
+- text 中不写资料编号和图片ID。只返回合法 JSON：
+{{"answerable":true,"steps":[{{"text":"面向用户的步骤","chunk_id":"知识块ID","quote":"手册原文"}}],"image_ids":[]}}
 """
 
 
@@ -116,6 +107,10 @@ def build_prompt_package(
     user_images: list[str] | None = None,
     max_answer_images: int = 3,
     conversation_history: list[ConversationTurn] | None = None,
+    summary: str = "",
+    state: dict | None = None,
+    history_budget: int = 512,
+    input_budget: int = 15000,
 ) -> dict[str, Any]:
     """构造完整的模型输入包。"""
     # 接收用户原始问题 + `context_package`
@@ -131,16 +126,27 @@ def build_prompt_package(
     if not context_package["context"]:
         raise ValueError("没有可供大模型参考的知识上下文。")
 
-    user_prompt = build_user_prompt(
-        question=clean_question,
-        context=context_package["context"],
-        image_ids=context_package["image_ids"],
-        max_answer_images=max_answer_images,
-        conversation_history=conversation_history,
-        image_groups=context_package.get("image_groups", []),
-    )
+    def render(turns, notes):
+        return build_user_prompt(
+            question=clean_question, context=context_package["context"],
+            image_ids=context_package["image_ids"], max_answer_images=max_answer_images,
+            conversation_history=turns, image_groups=context_package.get("image_groups", []),
+            memory_text=notes,
+        )
+
+    # 包括固定指令、当前问题、已选证据、消息格式和图片占位；输出已由调用方预留。
+    overhead = estimate_tokens(SYSTEM_PROMPT) + 32 + 1024 * len(current_user_images)
+    base_cost = overhead + estimate_tokens(render([], ""))
+    recent, notes = pack_history(conversation_history or [], summary, state or {},
+                                 max(0, min(history_budget, input_budget - base_cost - 8)))
+    user_prompt = render(recent, notes)
     # 组装并返回完整数据包，这个字典就是后续传给大模型调用模块的数据。
     return {
+        "question": clean_question,
+        "estimated_input_tokens": overhead + estimate_tokens(user_prompt),
+        "history_count": len(recent),
+        "visible_evidence": context_package.get("visible_evidence", {}),
+        "images_by_chunk": {r["chunk_id"]: r["image_ids"] for r in context_package.get("records", [])},
         "system_prompt": SYSTEM_PROMPT,
         "user_prompt": user_prompt,
         "image_ids": context_package["image_ids"],

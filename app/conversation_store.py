@@ -1,8 +1,11 @@
+import json
 import sqlite3
 from pathlib import Path
 from threading import RLock
 from time import time_ns
 from typing import TypedDict
+
+from app.memory import advance_state, summarize
 
 
 class ConversationTurn(TypedDict):
@@ -77,6 +80,15 @@ class ConversationStore:
             )
             self._connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS conversation_memory (
+                    session_id TEXT PRIMARY KEY REFERENCES conversation_sessions(session_id) ON DELETE CASCADE,
+                    summary TEXT NOT NULL,
+                    state TEXT NOT NULL
+                )
+                """
+            )
+            self._connection.execute(
+                """
                 CREATE INDEX IF NOT EXISTS
                     idx_conversation_turns_session_id
                 ON conversation_turns(session_id, id)
@@ -98,10 +110,13 @@ class ConversationStore:
         self,
         session_id: str,
     ) -> list[ConversationTurn]:
-        """按时间顺序返回指定会话最近的问答历史。"""
+        return self.get_context(session_id)[0]
+
+    def get_context(self, session_id: str) -> tuple[list[ConversationTurn], dict]:
+        """同一次数据库事务读取近期原话、以及已移出窗口的摘要和状态。"""
         clean_session_id = session_id.strip()
         if not clean_session_id:
-            return []
+            return [], {}
 
         with self._lock, self._connection:
             session = self._connection.execute(
@@ -113,7 +128,7 @@ class ConversationStore:
                 (clean_session_id,),
             ).fetchone()
             if session is None:
-                return []
+                return [], {}
 
             self._connection.execute(
                 """
@@ -138,13 +153,17 @@ class ConversationStore:
                 (clean_session_id, self.max_turns),
             ).fetchall()
 
+            prefix = self._connection.execute(
+                "SELECT summary, state FROM conversation_memory WHERE session_id = ?", (clean_session_id,)
+            ).fetchone()
+
         return [
             {
                 "question": str(row["question"]),
                 "answer": str(row["answer"]),
             }
             for row in rows
-        ]
+        ], ({"summary": prefix["summary"], "state": json.loads(prefix["state"])} if prefix else {})
 
     def append_turn(
         self,
@@ -190,24 +209,29 @@ class ConversationStore:
                     accessed_at,
                 ),
             )
-            self._connection.execute(
-                """
-                DELETE FROM conversation_turns
-                WHERE session_id = ?
-                  AND id NOT IN (
-                      SELECT id
-                      FROM conversation_turns
-                      WHERE session_id = ?
-                      ORDER BY id DESC
-                      LIMIT ?
-                  )
-                """,
-                (
-                    clean_session_id,
-                    clean_session_id,
-                    self.max_turns,
-                ),
-            )
+            expired = self._connection.execute(
+                """SELECT id, question FROM conversation_turns WHERE session_id = ?
+                   ORDER BY id DESC LIMIT -1 OFFSET ?""", (clean_session_id, self.max_turns)
+            ).fetchall()
+            if expired:
+                prefix = self._connection.execute(
+                    "SELECT summary, state FROM conversation_memory WHERE session_id = ?", (clean_session_id,)
+                ).fetchone()
+                summary = prefix["summary"] if prefix else ""
+                state = json.loads(prefix["state"]) if prefix else {}
+                for row in reversed(expired):
+                    updated = advance_state(state, row["question"])
+                    if any(state.get(k) and state.get(k) != updated.get(k) for k in ("product", "model")):
+                        summary = ""
+                    summary = summarize(summary, row["question"])
+                    state = updated
+                self._connection.execute(
+                    "INSERT OR REPLACE INTO conversation_memory VALUES (?, ?, ?)",
+                    (clean_session_id, summary, json.dumps(state, ensure_ascii=False)),
+                )
+                self._connection.executemany(
+                    "DELETE FROM conversation_turns WHERE id = ?", [(row["id"],) for row in expired]
+                )
             self._remove_old_sessions()
 
     def _remove_old_sessions(self) -> None:

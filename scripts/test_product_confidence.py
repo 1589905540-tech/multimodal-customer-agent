@@ -131,7 +131,7 @@ def main() -> None:
         # isclose() 的含义是：两个数字只要足够接近，就认为相等。这是测试浮点数的标准方式。
         and isclose(
             boosted_results[0]["score"],
-            0.70,
+            0.5 + 0.15,  # 两个榜单中只出现在语义榜第 1 名。
             rel_tol=1e-9,
             abs_tol=1e-9,
         )

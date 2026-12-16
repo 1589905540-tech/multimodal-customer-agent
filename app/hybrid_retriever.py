@@ -1,7 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from app.retriever import (
     KNOWLEDGE_RECORDS,
+    detect_product,
+    mentioned_models,
+    model_chunks,
     search_records,
 )
 from app.semantic_retriever import semantic_search
@@ -14,172 +18,71 @@ POSITION_BY_CHUNK_ID = {
     record["chunk_id"]: index for index, record in enumerate(KNOWLEDGE_RECORDS)
 }
 
-# 从知识库中收集所有产品名称。
-# 按名称长度从长到短排序，避免短名称优先匹配造成误判。
-PRODUCT_NAMES = sorted(
-    {
-        str(record.get("product", "")).strip()
-        for record in KNOWLEDGE_RECORDS
-        if str(record.get("product", "")).strip()
-    },
-    key=len,
-    reverse=True,
-)
-
-# 产品别名词典：口语简称和产品特有部件词 -> 标准产品名。
-# 动机：评测发现"鼠标用几号电池"无法命中产品名"蓝牙激光鼠标"，
-# "冷藏室的温度怎么调节"无法命中"冰箱"，导致产品硬过滤失效，
-# 跨产品记录混入上下文。命中别名与命中产品名同等生效。
-# 注意：别名词是启发式，命中后走硬过滤；若问题同时提到多个产品，
-# 仍按"标准产品名优先、别名兜底"的顺序取第一个命中。
-PRODUCT_ALIASES = {
-    "vr": "VR头显",
-    "头显": "VR头显",
-    "鼠标": "蓝牙激光鼠标",
-    "键盘": "功能键盘",
-    "手环": "健身追踪器",
-    "手表": "健身追踪器",
-    "温控器": "可编程温控器",
-    "净化器": "空气净化器",
-    "工学椅": "人体工学椅",
-    "电竞椅": "人体工学椅",
-    "电动车": "儿童电动摩托车",
-    "冷藏室": "冰箱",
-    "冷冻室": "冰箱",
-    "水上摩托": "摩托艇",
-    "发电机组": "发电机",
-    "蒸汽拖把": "蒸汽清洁机",
-    "清洁机": "蒸汽清洁机",
-    "健身车": "健身单车",
-    "单车": "健身单车",
-}
-
-
-def detect_product(query: str) -> str | None:
-    """从用户问题中识别明确提到或通过别名指代的产品。"""
-    clean_query = query.strip().lower()
-
-    if not clean_query:
-        return None
-
-    # 标准产品名优先匹配（长名在前），避免"蓝牙激光鼠标"被别名"鼠标"抢先。
-    for product in PRODUCT_NAMES:
-        if product.lower() in clean_query:
-            return product
-    # 问题里没有标准产品名时，再尝试别名映射。
-    for alias, product in PRODUCT_ALIASES.items():
-        if alias in clean_query:
-            return product
-    # 都没有命中，返回None
-    return None
-
-
 def build_candidates(
     query: str,
     semantic_top_k: int = 10,
-    keyword_bonus: float = 1.0,
-    # 默认不加分；只有 soft_boost 策略传入产品名才触发加分。
     preferred_product: str | None = None,
-    # 加分值默认 0.15
     product_bonus: float = 0.15,
+    original_query: str | None = None,
+    target_product: str | None = None,
+    active_model: str | None = None,
 ) -> list[dict[str, Any]]:
-    """合并关键词结果和语义结果，并计算混合分数。"""
-    # 先判断问题中是否明确提到了某个产品
-    target_product = detect_product(query)
+    """每个问题走两路召回，同一块在多个榜单靠前时，RRF 分数更高。"""
+    product = target_product or detect_product(original_query if original_query is not None else query)
 
-    # 如果识别到了产品，语义检索先多取一些候选。
-    # 原因：假设只取20条，其中有3条相机记录。如果取完前20条后过滤，相机记录会被删掉，所以先取semantic_top_k * 3 条，再过滤产品，以保留足够多的目标产品记录。
-    semantic_fetch_k = semantic_top_k * 3 if target_product else semantic_top_k
+    models = mentioned_models(original_query or query) or ([active_model] if active_model else [])
+    exact = model_chunks(models)
+    if exact and not product:
+        products = {KNOWLEDGE_RECORDS[POSITION_BY_CHUNK_ID[c]]["product"] for c in exact}
+        if len(products) == 1:
+            product = products.pop()
+    # 小库取两倍候选深度：某一路排在 20 名外的片段也有机会融合。
+    depth = semantic_top_k * 2
+    rrf_k = 4  # 短榜单重视靠前名次，单路第一名仍有机会进入前三。
 
-    # 调用语义检索，拿到向量召回结果，自带score
-    semantic_results = semantic_search(
-        query,
-        top_k=semantic_fetch_k,
-    )
+    def retrieve_lists(text: str):
+        dense = semantic_search(text, top_k=depth * (3 if product else 1))
+        lexical = search_records(KNOWLEDGE_RECORDS, text)
+        lists = []
+        for channel, records in (("semantic", dense), ("keyword", lexical)):
+            if product:
+                records = [r for r in records if r["product"] == product]
+            if exact:
+                # 明确型号时先排写有该型号的块，通用说明仍可补充。
+                records = sorted(records, key=lambda r: r["chunk_id"] in exact, reverse=True)
+            lists.append((channel, records[:depth]))
+        return lists
 
-    # 如果问题中明确提到产品，只保留该产品的记录
-    if target_product:
-        semantic_results = [
-            record for record in semantic_results if record["product"] == target_product
-        ][:semantic_top_k]
+    queries = list(dict.fromkeys(text for text in (query, original_query) if text))
+    if len(queries) == 2:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lists = [item for pair in pool.map(retrieve_lists, queries) for item in pair]
+    else:
+        lists = retrieve_lists(query)
 
-    # 调用关键词检索，返回字面关键词命中记录
-    keyword_results = search_records(
-        KNOWLEDGE_RECORDS,
-        query,
-    )
-
-    # 关键词结果也应用同样的产品过滤。
-    if target_product:
-        keyword_results = [
-            record for record in keyword_results if record["product"] == target_product
-        ]
-
-    # 使用chunk_id作为字典的键，自动合并同一条知识（空字典，字典key唯一性，同一个chunk_id只能存在一条，如果即被语义召回又被关键词命中，就合并到同一个字典项）
     candidates = {}
+    channels: dict[str, set[str]] = {}
+    for channel, records in lists:
+        seen = set()
+        for rank, record in enumerate(records, 1):
+            chunk_id = record["chunk_id"]
+            if chunk_id in seen:
+                continue
+            seen.add(chunk_id)
+            if chunk_id not in candidates:
+                candidates[chunk_id] = dict(record, score=0.0)
+                channels[chunk_id] = set()
+            candidates[chunk_id]["score"] += 1 / (rrf_k + rank)
+            channels[chunk_id].add(channel)
 
-    for record in semantic_results:
-        chunk_id = record["chunk_id"]
-        # .copy字典拷贝
-        candidate = record.copy()
-
-        # semantic_search原本把余弦相似度保存在score中。
-        # .pop("score")：字典方法，取出key对应的值，同时把这个key从字典删掉（就是把原本的score拿出来存到semantic_score，原字典不再保留score）
-        semantic_score = candidate.pop("score")
-
-        candidate["semantic_score"] = semantic_score
-        candidate["keyword_hit"] = False
-        # 用 chunk_id 去重，字典的键不能重复。同一个 chunk_id 再出现时，会找到同一个候选项。
-        candidates[chunk_id] = candidate
-
-    # 遍历关键词命中结果
-    for record in keyword_results:
-        chunk_id = record["chunk_id"]
-
-        # 就是关键词命中，但是没有出现在语义召回结果里
-        if chunk_id not in candidates:
-            # copy一份记录
-            candidate = record.copy()
-            # 没有语义分数
-            candidate["semantic_score"] = 0.0
-            # 标记关键词命中，存入字典
-            candidate["keyword_hit"] = True
-            candidates[chunk_id] = candidate
-        else:
-            # 即关键词命中，又语义命中
-            # 已经存在candidates，不需要新建条目，只把标记`keyword_hit`改成 True，实现合并
-            candidates[chunk_id]["keyword_hit"] = True
-            """"截至到这：candidate字典已经存放全部（语义∪关键词）记录，自动完成去重"""
-    # 拿到所有vaule，循环打分
-    for candidate in candidates.values():
-        semantic_score = candidate["semantic_score"]
-
-        # 先计算关键词和语义检索得分。
-        if candidate["keyword_hit"]:
-            candidate["score"] = semantic_score + keyword_bonus
-            candidate["retrieval_type"] = "keyword+semantic"
-        else:
-            # 只有语义召回
-            candidate["score"] = semantic_score
-            candidate["retrieval_type"] = "semantic"
-
-        # 如果产品符合视觉识别结果，再统一增加产品分数。
-        if (
-            preferred_product
-            and candidate["product"] == preferred_product
-        ):
+    for chunk_id, candidate in candidates.items():
+        # 缩放到 0–1 后，同一套相邻块惩罚和视觉提示加分仍可使用。
+        candidate["score"] *= (rrf_k + 1) / len(lists)
+        candidate["retrieval_type"] = "+".join(sorted(channels[chunk_id]))
+        if preferred_product and candidate["product"] == preferred_product:
             candidate["score"] += product_bonus
             candidate["retrieval_type"] += "+product_hint"
-
-    # sorted:第一个参数:待排序数据;lambda 匿名函数:排序依据,拿每条记录的score作为排序权重
-    ranked_candidates = sorted(
-        candidates.values(),
-        key=lambda record: record["score"],
-        # 默认从小到大，reverse=True 降序。
-        reverse=True,
-    )
-
-    return ranked_candidates
+    return sorted(candidates.values(), key=lambda r: r["score"], reverse=True)
 
 
 def expand_context(
@@ -244,6 +147,10 @@ def expand_context(
         reverse=True,
     )
 
+    # 前三条留给直接命中的证据，邻居用于补全操作步骤。
+    leading_ids = {seed["chunk_id"] for seed in seeds[:3]}
+    ranked_results = seeds[:3] + [r for r in ranked_results if r["chunk_id"] not in leading_ids]
+
     # 只把接口真正需要的字段返回出去。
     public_results = []
 
@@ -276,6 +183,9 @@ def hybrid_search(
     max_results: int = 20,
     preferred_product: str | None = None,
     product_bonus: float = 0.15,
+    original_query: str | None = None,
+    target_product: str | None = None,
+    active_model: str | None = None,
 ) -> list[dict[str, Any]]:
     """执行完整的混合检索流程"""
     # 调用`build_candidates`做语义 + 关键词混合召回打分
@@ -284,6 +194,9 @@ def hybrid_search(
         semantic_top_k=semantic_top_k,
         preferred_product=preferred_product,
         product_bonus=product_bonus,
+        original_query=original_query,
+        target_product=target_product,
+        active_model=active_model,
     )
 
     # 切片取前`seed_top_k`条，作为种子集合

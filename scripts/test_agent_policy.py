@@ -36,7 +36,8 @@ def main() -> None:
     reviewed = review_evidence(
         troubleshooting,
         {
-            "references": [{"chunk_id": "record-1"}],
+            "references": [{"chunk_id": "record-1", "text": "等待指示灯亮起。"}],
+            "citations": [{"chunk_id": "record-1", "quote": "等待指示灯亮起。", "text": "等待指示灯亮起。"}],
             "metrics": {"context_record_count": 1},
         },
     )

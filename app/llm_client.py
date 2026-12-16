@@ -3,7 +3,7 @@ import json
 import re
 
 # 数据类装饰器，用来专门存放数据的类
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 # 高精度计时器，专门用来测代码执行耗时
@@ -20,6 +20,7 @@ from openai import (
 )
 
 from app.config import Settings
+from app.evidence import INSUFFICIENT, mock_grounded_answer, verify_steps
 from app.model_resilience import (
     CircuitOpenError,
     ResilienceExhaustedError,
@@ -72,6 +73,7 @@ class LLMResult:
     finish_reason: str | None
     attempt_count: int = 1
     circuit_state: str = "closed"
+    citations: list[dict[str, str]] = field(default_factory=list)
 
 
 # `@lru_cache(maxsize=4)`：缓存客户端实例（最多只缓存4个客户端实例）。参数：api 密钥、接口地址、超时时间。
@@ -361,6 +363,30 @@ def _translate_provider_error(
     )
 
 
+def parse_answer_package(raw: str, package: dict) -> tuple[str, list[str], list[dict]]:
+    if "visible_evidence" not in package:  # 视觉预分析沿用自己的 JSON 格式。
+        answer, images = parse_structured_output(
+            raw, package["image_ids"], package.get("max_answer_images", 3), package.get("image_groups")
+        )
+        return answer, images, []
+    steps = verify_steps(raw, package["visible_evidence"])
+    if not steps:
+        return INSUFFICIENT, [], []
+    answer = "\n".join(step.text.strip() for step in steps)
+    cited_images = {image for step in steps for image in package["images_by_chunk"].get(step.chunk_id, [])}
+    groups = [[image for image in group if image in cited_images] for group in package["image_groups"]]
+    proposed = json.loads(raw).get("image_ids", [])
+    chosen = [image for image in proposed if image in cited_images]
+    groups = [g for g in groups if any(image in chosen for image in g)]
+    answer, images = parse_structured_output(
+        json.dumps({"answer": answer, "image_ids": chosen}), package["image_ids"],
+        package.get("max_answer_images", 3), groups,
+    )
+    if not answer:
+        return INSUFFICIENT, [], []
+    return answer, images, [step.model_dump() for step in steps]
+
+
 # 对外公开主函数：pipline文件里要调用的入口。
 def generate_answer(
     prompt_package: dict[str, Any],
@@ -373,16 +399,21 @@ def generate_answer(
 
     # 第一分支判断：mock：直接调用模拟函数，不走任何网络请求。本地调试模式。
     if settings.llm_provider == "mock":
-        answer = mock_generate_answer(prompt_package)
+        image_ids = prompt_package["image_ids"][:prompt_package.get("max_answer_images", 3)]
+        citations = []
+        if "visible_evidence" in prompt_package:
+            raw = mock_grounded_answer(prompt_package["question"], prompt_package["visible_evidence"], prompt_package["image_ids"])
+            answer, image_ids, citations = parse_answer_package(raw, prompt_package)
+        else:
+            answer = mock_generate_answer(prompt_package)
 
         # （结束时间戳 - 开始时间戳）`* 1000`：把秒转成毫秒
         latency_ms = round((perf_counter() - started_at) * 1000)
         return LLMResult(
             answer=answer,
             # 直接取候选图片前几张，模拟模型候选。
-            image_ids=prompt_package["image_ids"][
-                : prompt_package.get("max_answer_images", 3)
-            ],
+            image_ids=image_ids,
+            citations=citations,
             provider=settings.llm_provider,
             model=settings.llm_model,
             prompt_tokens=0,
@@ -584,24 +615,14 @@ def generate_answer(
     if not isinstance(raw_output, str) or not raw_output.strip():
         raise LLMClientError("大模型返回了空回答。")
 
-    answer, selected_image_ids = parse_structured_output(
-        raw_output=raw_output,
-        candidate_image_ids=prompt_package["image_ids"],
-        candidate_image_groups=prompt_package.get(
-            "image_groups",
-            [],
-        ),
-        max_images=prompt_package.get(
-            "max_answer_images",
-            3,
-        ),
-    )
+    answer, selected_image_ids, citations = parse_answer_package(raw_output, prompt_package)
 
     latency_ms = round((perf_counter() - started_at) * 1000)
 
     return LLMResult(
         answer=answer.strip(),
         image_ids=selected_image_ids,
+        citations=citations,
         provider=request_provider,
         model=request_model,
         prompt_tokens=prompt_tokens,

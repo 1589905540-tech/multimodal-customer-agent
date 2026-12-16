@@ -21,7 +21,8 @@ def evaluate_case(case: dict[str, Any]) -> dict[str, Any]:
         decision = review_evidence(
             decision,
             {
-                "references": ([{"chunk_id": "eval-evidence"}] if has_evidence else []),
+                "references": ([{"chunk_id": "eval-evidence", "text": "评测原文"}] if has_evidence else []),
+                "citations": [{"chunk_id": "eval-evidence", "quote": "评测原文", "text": "评测原文"}] if has_evidence else [],
                 "metrics": {"context_record_count": 1 if has_evidence else 0},
             },
         )

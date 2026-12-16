@@ -127,6 +127,10 @@ class Settings(BaseSettings):
         le=100,
     )
 
+    # 本地估算的模型窗口；先留生成空间，再放手册，剩余额度才分给历史。
+    context_window_tokens: int = Field(default=16384, ge=2048, le=1000000)
+    history_token_budget: int = Field(default=512, ge=64, le=8192)
+
     # 全局上下文总字符上限
     max_context_chars: int = Field(
         default=10000,

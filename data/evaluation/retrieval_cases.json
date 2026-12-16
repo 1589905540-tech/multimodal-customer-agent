@@ -300,9 +300,7 @@
     "expected_product": "发电机",
     "expected_image_ids": [
       "Manual18_17"
-    ],
-    "known_failure": true,
-    "known_failure_reason": "语义相近的接地/导线片段挤掉目标接线片段,目标chunk排在top20之外,待重排优化"
+      ]
   },
   {
     "case_id": "ac_remote_extra_keys",

@@ -22,6 +22,7 @@ def make_service_result(
     """构造符合 ChatResponse 要求的模拟业务结果。"""
     return {
         "answer": answer,
+        "citations": [{"text": answer, "chunk_id": "api_test_001", "quote": "请先找到表带卡扣"}],
         "references": [
             {
                 "chunk_id": "api_test_001",

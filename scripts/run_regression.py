@@ -24,6 +24,7 @@ def load_tests(
     from scripts.test_chat_stream import main as test_chat_stream
     from scripts.test_conversation import main as test_conversation
     from scripts.test_evaluation import main as test_evaluation
+    from scripts.test_grounded_chat import main as test_grounded_chat
     from scripts.test_image_ranking import (
         main as test_image_ranking,
     )
@@ -61,6 +62,7 @@ def load_tests(
         ("接口层测试", test_api),
         ("API鉴权测试", test_auth),
         ("多轮会话测试", test_conversation),
+        ("手册引用与跨接口会话", test_grounded_chat),
         ("评测工具测试", test_evaluation),
         ("可观测性测试", test_observability),
         ("模型韧性测试", test_model_resilience),
